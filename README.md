@@ -6,7 +6,10 @@ never updates an existing project automatically.
 
 ## Generate a repository
 
-Requires Python 3.11 or newer; no dependencies or network access are needed.
+Requires Python 3.11 or newer. By default the scaffold uses Git 2.28+ and your
+configured commit identity to create a local repository on `main`. Its first
+commit contains the generated starter, including ignore rules and template
+provenance. This works offline.
 
 ```sh
 python3 scripts/scaffold.py component my-service ../my-service --display-name "My Service"
@@ -15,6 +18,23 @@ python3 scripts/scaffold.py mobile my-app ../my-app --platform ios-swift --displ
 python3 scripts/scaffold.py mobile my-app ../my-app --platform android-kotlin
 python3 scripts/scaffold.py mobile my-app ../my-app --platform cross-platform
 ```
+
+To create and publish a new **private** GitHub repository in the same operation,
+supply its owner and name. This option requires an authenticated GitHub CLI on
+github.com with permission to create the repository and Git credentials for pushing.
+
+```sh
+python3 scripts/scaffold.py component my-service ../my-service --github-private OWNER/my-service
+```
+
+The scaffold creates an empty private repository, verifies the owner, name,
+visibility and empty state, then pushes the captured baseline and configures
+`main` to track `origin/main`. A name collision stops publication. If the remote
+step fails, the local commit is ready to use. Run `git status -sb` and
+`git remote -v` in the generated project, and inspect the named repository on
+GitHub before retrying the failed step. If creation succeeded but pushing failed,
+verify the remote is still private and empty before pushing the baseline.
+For a files-only export, pass `--no-git`. This mode needs only Python.
 
 The destination must be absent or empty. Mobile profiles provide platform guidance
 and directories; generate Xcode, Gradle or framework projects using native tooling.

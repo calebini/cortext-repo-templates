@@ -1,6 +1,20 @@
 # Implementation Plan
 
-## Current State
+## Current delivery — repository initialization
+
+Version 0.5.0 adds a local root commit to all new projects, a files-only
+export, and optional publication to a new private GitHub repository. The CLI
+and its Python entry point use the same generator.
+
+Acceptance evidence for the [initialization contract](../specs/HLD.md#repository-initialization)
+includes real local commits across all five variants, retry after failed Git
+initialization, and a real push to a disposable bare remote. The GitHub adapter
+test simulates creation, collision and visibility responses. The suite also
+exercises denied publication and a push failure while preserving the local
+commit. Live GitHub publication and migration of existing projects are outside
+this verification.
+
+## Previous Go delivery state
 
 Go profile 0.3.0 is the current delivery, authorized for implementation, commit and
 push on 2026-10-25. See [the decision](../specs/decisions/0003-minimal-go-profile.md).

@@ -6,8 +6,10 @@ from pathlib import Path
 import tempfile
 import subprocess
 import sys
+import os
 import tomllib
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('scaffold', ROOT / 'scripts/scaffold.py')
@@ -16,6 +18,93 @@ SPEC.loader.exec_module(MODULE)
 
 
 class ScaffoldTests(unittest.TestCase):
+    def setUp(self):
+        identity = {'GIT_AUTHOR_NAME': 'Template Test', 'GIT_COMMITTER_NAME': 'Template Test',
+                    'GIT_AUTHOR_EMAIL': 'template@example.invalid', 'GIT_COMMITTER_EMAIL': 'template@example.invalid',
+                    'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'}
+        env = patch.dict(os.environ, identity)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_files_only_cli_needs_no_git_and_rejects_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'files'
+            cli = [sys.executable, str(ROOT / 'scripts/scaffold.py'), 'component', 'sample', str(target)]
+            result = subprocess.run([*cli, '--no-git', '--github-private', 'acme/sample'],
+                                    capture_output=True, env=dict(os.environ, PATH=''))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(target.exists())
+            result = subprocess.run([*cli, '--no-git'], check=True, capture_output=True,
+                                    env=dict(os.environ, PATH=''))
+            self.assertEqual(json.loads(result.stdout), json.loads((target / '.cortext-template.json').read_text()))
+            self.assertFalse((target / '.git').exists())
+
+    def test_offline_init_failure_leaves_empty_destination_retryable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'project'
+            target.mkdir()
+            with patch.dict(os.environ, PATH=''), self.assertRaisesRegex(ValueError, 'git is required'):
+                MODULE.scaffold('go', 'sample', target)
+            self.assertEqual(list(target.iterdir()), [])
+            with patch.dict(os.environ, GIT_DIR=str(Path(tmp)/'unrelated')):
+                MODULE.scaffold('go', 'sample', target)
+            self.assertFalse((Path(tmp)/'unrelated').exists())
+            self.assertTrue((target / '.git').is_dir())
+
+    def test_private_publication_pushes_only_baseline_and_tracks_main(self):
+        run = MODULE.command
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            target, remote = work / 'project', work / 'remote.git'
+            run(work, 'git', 'init', '--bare', str(remote))
+            calls = []
+            def simulate(cwd, *args):
+                if args[:3] == ('gh', 'repo', 'create'):
+                    self.assertEqual(args[3:], ('acme/sample', '--private'))
+                    calls.append('create')
+                    return ''
+                if args[:3] == ('gh', 'repo', 'view'):
+                    self.assertEqual(args[3], 'https://github.com/acme/sample')
+                    calls.append('verify')
+                    return json.dumps(dict(nameWithOwner='acme/sample', visibility='PRIVATE', isEmpty=True))
+                if args[:2] == ('git', 'push'):
+                    calls.append('push')
+                    return run(cwd, 'git', '-c', f'url.{remote.as_uri()}.insteadOf=https://github.com/acme/sample.git', *args[1:])
+                return run(cwd, *args)
+            with patch.object(MODULE, 'command', side_effect=simulate):
+                MODULE.scaffold('go', 'sample', target, github_private='acme/sample')
+            self.assertEqual(calls, ['create', 'verify', 'push'])
+            self.assertEqual(run(remote, 'git', 'show-ref'), run(target, 'git', 'rev-parse', 'HEAD') + ' refs/heads/main')
+            self.assertEqual(run(target, 'git', 'rev-parse', '--abbrev-ref', '@{u}'), 'origin/main')
+            self.assertEqual(run(target, 'git', 'status', '--porcelain'), '')
+
+    def test_failed_or_unverified_publication_preserves_local_commit(self):
+        run = MODULE.command
+        for failure in ('collision', 'public', 'wrong_owner', 'occupied', 'push_override', 'push_failed'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / 'project'
+                pushes = []
+                def simulate(cwd, *args):
+                    if args[:3] == ('gh', 'repo', 'create'):
+                        if failure == 'collision':
+                            raise ValueError('repository already exists')
+                        return ''
+                    if args[:3] == ('gh', 'repo', 'view'):
+                        return json.dumps(dict(nameWithOwner='other/sample' if failure == 'wrong_owner' else 'acme/sample',
+                                               visibility='PUBLIC' if failure == 'public' else 'PRIVATE',
+                                               isEmpty=failure != 'occupied'))
+                    if args[:3] == ('git', 'remote', 'get-url') and failure == 'push_override':
+                        return 'https://github.com/other/sample.git'
+                    if args[:2] == ('git', 'push'):
+                        pushes.append(args)
+                        raise ValueError('push failed')
+                    return run(cwd, *args)
+                with patch.object(MODULE, 'command', side_effect=simulate), self.assertRaisesRegex(ValueError, 'Local main baseline'):
+                    MODULE.scaffold('go', 'sample', target, github_private='acme/sample')
+                self.assertEqual(len(pushes), int(failure == 'push_failed'))
+                self.assertEqual(run(target, 'git', 'rev-list', '--count', 'main'), '1')
+                self.assertEqual(run(target, 'git', 'status', '--porcelain'), '')
+
     def test_display_names_preserve_values_in_python_and_toml(self):
         names = ['My "Quoted" Service', "Owner's Service", 'Triple """ quote',
                  'Path \\ service', 'Line\nBreak\tService', 'Café 🚀', 'Delete\x7fCharacter']
@@ -38,6 +127,15 @@ class ScaffoldTests(unittest.TestCase):
             with self.subTest(profile=profile, platform=platform), tempfile.TemporaryDirectory() as tmp:
                 target = Path(tmp) / 'sample'
                 MODULE.scaffold(profile, 'sample-app', target, platform=platform, display_name='Sample App')
+                def git(*args):
+                    return subprocess.check_output(['git', *args], cwd=target, text=True).strip()
+                self.assertEqual(git('branch', '--show-current'), 'main')
+                self.assertEqual(git('rev-list', '--count', 'HEAD'), '1')
+                self.assertEqual(git('status', '--porcelain'), '')
+                self.assertEqual(git('remote'), '')
+                self.assertEqual(set(git('ls-tree', '-r', '--name-only', 'HEAD').splitlines()),
+                                 {p.relative_to(target).as_posix() for p in target.rglob('*')
+                                  if p.is_file() and '.git' not in p.relative_to(target).parts})
                 for name in ('roadmap.md', 'implementation-plan.md', 'work-tracking.md'):
                     self.assertEqual((target / 'docs' / name).read_bytes(), (ROOT / 'base/docs' / name).read_bytes())
                 agents = (target / 'AGENTS.md').read_text()
@@ -55,7 +153,7 @@ class ScaffoldTests(unittest.TestCase):
                     for link in re.findall(r'\]\(([^)]+)\)', source.read_text()):
                         self.assertTrue((source.parent / link).exists(), (name, link))
                 for file in target.rglob('*'):
-                    if file.is_file():
+                    if file.is_file() and '.git' not in file.relative_to(target).parts:
                         self.assertNotIn('{{', file.read_text(), str(file))
                 if profile == 'component':
                     self.assertTrue((target / 'src/sample_app/cli.py').is_file())

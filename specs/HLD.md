@@ -17,6 +17,22 @@ toolchain and checks; native tooling initializes the module with its actual path
 records version and source digest, and writes to an absent or empty destination.
 Shared files cannot be silently overridden; AGENTS instructions merge explicitly.
 
+## Repository initialization
+
+All profiles establish a local `main` branch with a root commit covering the
+rendered starter, its ignore rules and its portable provenance. The default runs
+offline with the operator’s Git identity. A failed initialization leaves an
+empty destination for retry. The files-only option retains the original export
+behavior. Generation retains its existing absent-or-empty destination check.
+
+An explicit private-GitHub option creates a new repository at the supplied
+owner and name. Verify its identity, private visibility and empty state before
+uploading. Push the exact root commit to a new `main` branch and set upstream
+tracking. A name collision, failed verification or unexpected push destination
+stops publication. A remote failure preserves the local project and baseline.
+The template provenance describes the generated source independently of Git
+identity, commit time and hosting destination.
+
 ## Workflow contract
 
 Generated repositories use README for context, AGENTS for agent rules,

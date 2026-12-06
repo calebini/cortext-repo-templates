@@ -18,7 +18,7 @@ class GoProfileTests(unittest.TestCase):
     def test_native_initialization_and_quality_checks(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / 'sample'
-            MODULE.scaffold('go', 'sample-app', target)
+            MODULE.scaffold('go', 'sample-app', target, init_git=False)
             env = dict(os.environ, GOTOOLCHAIN='local', CGO_ENABLED='1')
 
             def run(*args):

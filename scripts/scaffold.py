@@ -6,8 +6,11 @@ import argparse
 import hashlib
 import json
 import keyword
+import os
 from pathlib import Path
 import re
+import subprocess
+from tempfile import TemporaryDirectory
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,9 +37,59 @@ def source_files(directory: Path) -> list[Path]:
                   if p.is_file() and not any(part in SKIP for part in p.relative_to(directory).parts))
 
 
+def command(cwd: Path, *args: str) -> str:
+    # A caller may itself be running inside a Git hook or another worktree.
+    # Start with the generated repository's own index, object store and refs.
+    env = os.environ.copy()
+    for key in ('GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE',
+                'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+                'GIT_QUARANTINE_PATH', 'GIT_NAMESPACE', 'GIT_SHALLOW_FILE'):
+        env.pop(key, None)
+    if args[0] == 'gh':
+        env.update(GH_HOST='github.com', GH_PROMPT_DISABLED='1')
+    try:
+        result = subprocess.run(args, cwd=cwd, env=env, capture_output=True,
+                                encoding='utf-8', errors='replace', check=True)
+    except FileNotFoundError as error:
+        raise ValueError(f'{args[0]} is required for this operation') from error
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f'{args[0]} {args[1]} failed: {error.stderr.strip()}') from error
+    return result.stdout.strip()
+
+
+def publish_private(destination: Path, repository: str, commit: str) -> None:
+    url = f'https://github.com/{repository}'
+    command(destination, 'gh', 'repo', 'create', repository, '--private')
+    info = json.loads(command(destination, 'gh', 'repo', 'view', url,
+                              '--json', 'nameWithOwner,isEmpty,visibility'))
+    if (not isinstance(info, dict) or str(info.get('nameWithOwner')).casefold() != repository.casefold()
+            or info.get('visibility') != 'PRIVATE' or info.get('isEmpty') is not True):
+        raise ValueError('Unable to verify an empty private repository at the requested destination')
+    command(destination, 'git', 'remote', 'add', 'origin', url + '.git')
+    push_urls = command(destination, 'git', 'remote', 'get-url', '--push', '--all', 'origin').splitlines()
+    expected = {url + '.git', f'git@github.com:{repository}.git',
+                f'ssh://git@github.com/{repository}.git'}
+    if len(push_urls) != 1 or push_urls[0] not in expected:
+        raise ValueError('The configured push destination differs from the verified GitHub repository')
+    # Push exactly the captured baseline. The empty lease also rejects a branch
+    # created between the GitHub check and this push.
+    command(destination, 'git', 'push', '--no-follow-tags', '--force-with-lease=refs/heads/main:',
+            'origin', f'{commit}:refs/heads/main')
+    command(destination, 'git', 'branch', '--set-upstream-to=origin/main', 'main')
+
+
+def write_files(directory: Path, output: dict[str, bytes]) -> None:
+    for name, raw in output.items():
+        target = directory / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open('xb') as stream:
+            stream.write(raw)
+
+
 def scaffold(profile: str, slug: str, destination: Path, *, platform: str | None = None,
              display_name: str | None = None, package_name: str | None = None,
-             template_root: Path = ROOT) -> dict:
+             template_root: Path = ROOT, init_git: bool = True,
+             github_private: str | None = None) -> dict:
     if profile not in {'component', 'mobile', 'go'}:
         raise ValueError('Unknown profile')
     if not re.fullmatch(r'[a-z][a-z0-9]*(?:-[a-z0-9]+)*', slug):
@@ -50,6 +103,11 @@ def scaffold(profile: str, slug: str, destination: Path, *, platform: str | None
         raise ValueError('Only the mobile profile takes a platform')
     if profile != 'component' and package_name is not None:
         raise ValueError('Package name applies only to the component profile')
+    if github_private is not None:
+        if not init_git:
+            raise ValueError('Private GitHub publication requires local Git initialization')
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*', github_private):
+            raise ValueError('Use OWNER/REPO for the private GitHub destination')
     if destination.is_symlink():
         raise ValueError('Destination cannot be a symlink')
     if destination.exists() and (not destination.is_dir() or any(destination.iterdir())):
@@ -117,11 +175,31 @@ def scaffold(profile: str, slug: str, destination: Path, *, platform: str | None
         path = Path(name)
         if path.is_absolute() or '..' in path.parts or '{{' in name:
             raise ValueError('Invalid rendered template path')
-    for name, raw in output.items():
-        target = destination / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open('xb') as stream:
-            stream.write(raw)
+    if init_git:
+        destination.mkdir(parents=True, exist_ok=True)
+        # Prepare the root commit in isolation. If Git or signing/author setup
+        # fails, the destination is empty and the same command can be retried.
+        with TemporaryDirectory(prefix='.cortext-init-', dir=destination) as tmp:
+            work = Path(tmp)
+            write_files(work, output)
+            command(work, 'git', 'init', '--initial-branch=main')
+            command(work, 'git', '--literal-pathspecs', 'add', '--', *sorted(output))
+            command(work, 'git', 'commit', '-m', 'Initialize project from Cortext template')
+            commit = command(work, 'git', 'rev-parse', 'HEAD')
+            tracked = command(work, 'git', 'ls-tree', '-r', '-z', '--name-only', commit)
+            if set(tracked.rstrip('\0').split('\0')) != output.keys():
+                raise ValueError('Initial commit differs from the generated file list')
+            write_files(destination, output)
+            (work / '.git').rename(destination / '.git')
+        if github_private:
+            try:
+                publish_private(destination, github_private, commit)
+            except ValueError as error:
+                raise ValueError(f'Local main baseline {commit[:12]} is ready at {destination}. '
+                                 f'GitHub setup for {github_private} did not finish. '
+                                 f'Check the remote before retrying publication. {error}') from error
+    else:
+        write_files(destination, output)
     return provenance
 
 
@@ -133,11 +211,16 @@ def main() -> None:
     parser.add_argument('--platform', choices=sorted(PLATFORMS))
     parser.add_argument('--display-name')
     parser.add_argument('--package-name')
+    setup = parser.add_mutually_exclusive_group()
+    setup.add_argument('--no-git', action='store_true', help='Generate only the template files')
+    setup.add_argument('--github-private', metavar='OWNER/REPO',
+                       help='Create a new private GitHub repository and push the initial main commit')
     args = parser.parse_args()
     try:
         result = scaffold(args.profile, args.slug, args.destination,
                           platform=args.platform, display_name=args.display_name,
-                          package_name=args.package_name)
+                          package_name=args.package_name, init_git=not args.no_git,
+                          github_private=args.github_private)
     except ValueError as error:
         parser.error(str(error))
     print(json.dumps(result, sort_keys=True))
