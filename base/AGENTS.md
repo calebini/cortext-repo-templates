@@ -18,3 +18,9 @@
 
 See `docs/work-tracking.md` for artifact responsibilities and
 `specs/repo-standard.md` for the selected profile's engineering standard.
+
+## Shared capabilities
+
+For Cortext projects, define the consumer’s required behavior, safeguards and acceptance examples before choosing shared infrastructure. When a capability appears missing, check the underlying provider or system independently using versioned evidence. Distinguish provider limits, missing adapter support, profile restrictions and unverified behavior. Unknown support stays open for investigation.
+
+Propose the smallest suitable profile or shared extension before reducing scope. For a meaningful gap, record the requirement, evidence, owner and parity test in the existing plan. Surface trade-offs for explicit decision. Preserve authorized native paths until parity is demonstrated. Never silently weaken guarantees, enable a fallback or treat a proposal as permission to run it.
