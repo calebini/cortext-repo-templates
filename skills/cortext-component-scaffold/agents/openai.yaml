@@ -1,0 +1,4 @@
+interface:
+  display_name: "Cortext Component Scaffold"
+  short_description: "Scaffold and review Cortext repository profiles"
+  default_prompt: "Use $cortext-component-scaffold to create or review this repository using the appropriate Cortext profile."

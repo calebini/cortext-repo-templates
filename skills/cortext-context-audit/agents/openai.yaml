@@ -1,0 +1,4 @@
+interface:
+  display_name: "Cortext Context Audit"
+  short_description: "Assess component guidance with a comparable scorecard"
+  default_prompt: "Use $cortext-context-audit to assess this repository and produce its v1 scorecard."
